@@ -595,3 +595,104 @@ regular grid geometry + condition
 -> u_r, u_z, sigma_vm
 ```
 
+## Follow-up: Full FEM Label Dataset Generated
+
+Later in this same work stream, generated FEM labels for all currently
+available GE90 processed geometry samples using the frozen `sdfdata`
+axisymmetric PDF workflow.
+
+Automation added in the related FEM workspace:
+
+```text
+/home/vipuser/sdfdata/scripts/build_not_fem_dataset.py
+/home/vipuser/sdfdata/scripts/run_not_fem_remaining.py
+```
+
+The run used:
+
+```text
+/home/vipuser/sdfdata/scripts/ge90_axisym_pdf_workflow.py
+bc_mode = bore_mean_ur0
+jobs = 20
+```
+
+Execution notes:
+
+```text
+1000 PDF files were present.
+990 processed geometry NPZ files were present.
+10 PDF ids had no processed geometry NPZ and were skipped.
+990 FEM labels were completed successfully.
+0 FEM failures were recorded.
+```
+
+Skipped ids due to missing processed geometry NPZ:
+
+```text
+sample_101
+sample_499
+sample_521
+sample_683
+sample_774
+sample_817
+sample_825
+sample_865
+sample_884
+sample_929
+```
+
+Final NOT FEM dataset:
+
+```text
+GE90HPTSTG1_1000/data/not_fem/ge90_pdf_axisym_boremean_all_geometry_jobs20
+```
+
+Validated contents:
+
+```text
+geometry_npz: 990
+fe_field:    990
+scalar rows: 990
+failures:    0
+manifest:    990 rows
+```
+
+The dataset contains:
+
+```text
+geometry_npz/*.npz
+conditions/conditions.csv
+fe_scalar/scalar_labels.csv
+fe_scalar/scalar_failures.csv
+fe_field/*.npz
+manifest.csv
+dataset_metadata.json
+README.md
+```
+
+Units exported for NOT consumption:
+
+```text
+length: m
+stress: Pa
+mass: kg
+density: kg/m^3
+omega: rad/s
+```
+
+Field labels use FEM mesh nodes as query points:
+
+```text
+query_points [N,2] in meters
+u_r, u_z in meters
+sigma_vm in Pa
+cells for triangle connectivity
+```
+
+Data policy:
+
+```text
+The generated raw FEM results are about 12 GB.
+The exported NOT FEM dataset is about 7.3 GB.
+Both are kept on disk but ignored by git, rather than committed to ordinary git.
+```
