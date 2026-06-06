@@ -1,0 +1,33 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Large generated GE90 data. Keep small scalar-label and split metadata tracked.
+*.prt
+GE90HPTSTG1_1000/data/raw/
+GE90HPTSTG1_1000/data/processed/
+GE90HPTSTG1_1000/data/reports/
+GE90HPTSTG1_1000/data/results/
+GE90HPTSTG1_1000/data/not_fem/
+GE90HPTSTG1_1000/data/splits/*
+!GE90HPTSTG1_1000/data/splits/not_scalar_smoke/
+!GE90HPTSTG1_1000/data/splits/not_scalar_smoke/*.txt
+
+# Training outputs. Track compact metrics/config/history, not model weights.
+runs/*
+!runs/not_scalar_smoke/
+!runs/not_scalar_smoke/config.json
+!runs/not_scalar_smoke/metrics_eval.json
+!runs/not_scalar_smoke/metrics_val.json
+!runs/not_scalar_smoke/normalizer.json
+!runs/not_scalar_smoke/train_history.csv
+*.pt
+*.pth
+*.ckpt
+
+# Local editor and OS noise.
+.DS_Store
+.idea/
+.vscode/

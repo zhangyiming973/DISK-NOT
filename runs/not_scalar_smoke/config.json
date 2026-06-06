@@ -1,0 +1,27 @@
+{
+  "batch_size": 4,
+  "condition_specs_path": "GE90HPTSTG1_1000/data/processed/condition_specs.jsonl",
+  "device": "cpu",
+  "dropout": 0.0,
+  "epochs": 1,
+  "geometry_dir": "GE90HPTSTG1_1000/data/processed/meridian_samples",
+  "hidden_channels": 8,
+  "labels_csv": "GE90HPTSTG1_1000/data/fe_scalar/scalar_labels.csv",
+  "lr": 0.001,
+  "mlp_hidden_dim": 32,
+  "model_config": {
+    "condition_dim": 6,
+    "dropout": 0.0,
+    "hidden_channels": 8,
+    "in_channels": 13,
+    "mlp_hidden_dim": 32,
+    "num_blocks": 2
+  },
+  "normalizer_path": "runs/not_scalar_smoke/normalizer.json",
+  "num_blocks": 2,
+  "run_dir": "runs/not_scalar_smoke",
+  "seed": 20260606,
+  "split_dir": "GE90HPTSTG1_1000/data/splits/not_scalar_smoke",
+  "val_fraction": 0.2,
+  "weight_decay": 0.0
+}

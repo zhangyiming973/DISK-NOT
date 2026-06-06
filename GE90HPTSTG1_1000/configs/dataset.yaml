@@ -1,0 +1,38 @@
+dataset_version: ge90_hpt_stg1_1000_v0.1
+raw_pdf_dir: GE90HPTSTG1_1000/data/raw/pdf
+param_table_path: GE90HPTSTG1_1000/data/raw/param_table.csv
+condition_specs_path: GE90HPTSTG1_1000/data/processed/condition_specs.jsonl
+meridian_samples_dir: GE90HPTSTG1_1000/data/processed/meridian_samples
+meridian_index_path: GE90HPTSTG1_1000/data/processed/meridian_index.csv
+reports_dir: GE90HPTSTG1_1000/data/reports
+
+defaults:
+  disk_type: HPT
+  material_id: Inco718
+  speed_rpm: 11292.0
+  temperature_c: 650.0
+  density_kg_per_mm3: 0.00000819
+  stress_limit_mpa: 1030.0
+  r_bore_mm: 87.5
+  r_outer_mm: 356.0
+  z_bore_mm: 48.15
+  z_rim_mm: 14.0
+
+sdf:
+  grid_shape: [256, 256]
+  sdf_clip_mm: 12.0
+  bbox_margin_mm: 8.0
+  sign: inside_negative
+
+quality:
+  min_contour_points: 350
+  radius_tolerance_mm: 2.5
+  width_tolerance_mm: 2.5
+  min_thickness_mm: 1.0
+  max_zero_level_error_grid_cells: 2.0
+  min_inside_pixels: 200
+
+preview:
+  dpi: 130
+  random_review_count: 10
+  random_seed: 20260606

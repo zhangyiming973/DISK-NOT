@@ -1,0 +1,12 @@
+{
+  "false_safe_count": 0.0,
+  "false_safe_rate": 0.0,
+  "loss": 7.497243881225586,
+  "mass_relative_mae": 0.9899049997329712,
+  "mass_spearman": 1.0,
+  "max_u_relative_mae": 1.0853111743927002,
+  "max_u_spearman": 0.4,
+  "max_vm_relative_mae": 0.8551948070526123,
+  "max_vm_spearman": 0.2,
+  "unsafe_count": 0.0
+}

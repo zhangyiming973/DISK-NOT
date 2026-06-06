@@ -1,0 +1,2 @@
+epoch,train_loss,val_loss,val_mass_relative_mae,val_max_vm_relative_mae,val_max_u_relative_mae,val_false_safe_rate
+1.0,7.860361099243164,7.497243881225586,0.9899049997329712,0.8551948070526123,1.0853111743927002,0.0
