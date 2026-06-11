@@ -49,7 +49,10 @@ class FieldNotPredictor:
                 query_points=torch.from_numpy(query_norm[None]).to(self.device),
                 query_mask=torch.from_numpy(query_mask_arr[None]).to(self.device),
             )
-        pred_raw = self.normalizer.denormalize_field_prediction({key: value.detach().cpu().numpy()[0] for key, value in pred_norm.items()})
+        pred_raw = self.normalizer.denormalize_field_prediction(
+            {key: value.detach().cpu().numpy()[0] for key, value in pred_norm.items()},
+            condition=canonical,
+        )
         return {"sample_id": sample.sample_id, **pred_raw}
 
 

@@ -32,6 +32,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--train-nq", type=int, default=2048)
     parser.add_argument("--eval-nq", type=int, default=4096)
+    parser.add_argument("--train-hotspot-nq", type=int, default=0)
+    parser.add_argument("--field-scaling", choices=["standard", "physics_norm"], default="standard")
+    parser.add_argument("--sampling-policy", choices=["random", "hotspot_mixed"], default="random")
+    parser.add_argument("--hotspot-fraction", type=float, default=0.25)
+    parser.add_argument("--hotspot-top-fraction", type=float, default=0.10)
+    parser.add_argument("--loss-weight-ur", type=float, default=1.0)
+    parser.add_argument("--loss-weight-uz", type=float, default=0.5)
+    parser.add_argument("--loss-weight-sigma-vm", type=float, default=2.0)
+    parser.add_argument("--loss-weight-hotspot", type=float, default=0.0)
     parser.add_argument("--backend", choices=["auto", "neuralop", "fallback"], default="auto")
     parser.add_argument("--hidden-channels", type=int, default=32)
     parser.add_argument("--encoder-layers", type=int, default=4)
@@ -62,6 +71,15 @@ def main() -> None:
         device=args.device,
         train_nq=args.train_nq,
         eval_nq=args.eval_nq,
+        train_hotspot_nq=args.train_hotspot_nq,
+        field_scaling=args.field_scaling,
+        sampling_policy=args.sampling_policy,
+        hotspot_fraction=args.hotspot_fraction,
+        hotspot_top_fraction=args.hotspot_top_fraction,
+        loss_weight_ur=args.loss_weight_ur,
+        loss_weight_uz=args.loss_weight_uz,
+        loss_weight_sigma_vm=args.loss_weight_sigma_vm,
+        loss_weight_hotspot=args.loss_weight_hotspot,
         backend=args.backend,
         hidden_channels=args.hidden_channels,
         encoder_layers=args.encoder_layers,

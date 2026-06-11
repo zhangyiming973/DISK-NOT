@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import json
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -10,10 +11,10 @@ import torch
 from torch.utils.data import DataLoader
 
 from disk_not.data.field_dataset import FieldDiskDataset
-from disk_not.data.field_normalizer import FieldNormalizer, fit_field_normalizer
+from disk_not.data.field_normalizer import FIELD_SCALING_STANDARD, FieldNormalizer, fit_field_normalizer
 from disk_not.data.split_builder import build_or_load_random_split
 from disk_not.eval.field_metrics import field_metrics
-from disk_not.losses.field_loss import field_mse_loss
+from disk_not.losses.field_loss import FieldLossWeights, field_loss_components, field_mse_loss
 from disk_not.models.field_fnogno import FieldFNOGNOConfig, build_field_fnogno
 
 
@@ -34,6 +35,15 @@ class FieldTrainConfig:
     device: str = "cpu"
     train_nq: int = 2048
     eval_nq: int = 4096
+    train_hotspot_nq: int = 0
+    field_scaling: str = FIELD_SCALING_STANDARD
+    sampling_policy: str = "random"
+    hotspot_fraction: float = 0.25
+    hotspot_top_fraction: float = 0.10
+    loss_weight_ur: float = 1.0
+    loss_weight_uz: float = 0.5
+    loss_weight_sigma_vm: float = 2.0
+    loss_weight_hotspot: float = 0.0
     backend: str = "auto"
     hidden_channels: int = 32
     encoder_layers: int = 4
@@ -62,7 +72,10 @@ def train_field_one_step(
     batch: dict[str, Any],
     optimizer: torch.optim.Optimizer,
     device: torch.device | str = "cpu",
-) -> torch.Tensor:
+    loss_weights: FieldLossWeights | dict[str, float] | None = None,
+    hotspot_top_fraction: float = 0.05,
+    return_components: bool = False,
+) -> torch.Tensor | dict[str, torch.Tensor]:
     dev = torch.device(device)
     model.train()
     optimizer.zero_grad(set_to_none=True)
@@ -73,10 +86,62 @@ def train_field_one_step(
         query_points=batch["query_points"],
         query_mask=batch["query_mask"],
     )
-    loss = field_mse_loss(pred, batch["field_target"], query_mask=batch["query_mask"], point_weight=batch["point_weight"])
-    loss.backward()
+    components = field_loss_components(
+        pred,
+        batch["field_target"],
+        query_mask=batch["query_mask"],
+        point_weight=batch["point_weight"],
+        loss_weights=loss_weights,
+        hotspot_top_fraction=hotspot_top_fraction,
+    )
+    components["loss_total"].backward()
     optimizer.step()
-    return loss.detach()
+    detached = {key: value.detach() for key, value in components.items()}
+    return detached if return_components else detached["loss_total"]
+
+
+def predict_field_model(
+    model: torch.nn.Module,
+    batch: dict[str, Any],
+    query_chunk_size: int | None = None,
+) -> dict[str, torch.Tensor]:
+    query_points = batch["query_points"]
+    query_mask = batch.get("query_mask")
+    if query_chunk_size is None or query_chunk_size <= 0 or query_points.shape[1] <= query_chunk_size:
+        return model(
+            geometry_grid=batch["geometry_grid"],
+            condition=batch["condition"],
+            query_points=query_points,
+            query_mask=query_mask,
+        )
+
+    chunks: dict[str, list[torch.Tensor]] = {"u_r": [], "u_z": [], "sigma_vm": []}
+    for start in range(0, query_points.shape[1], int(query_chunk_size)):
+        end = min(start + int(query_chunk_size), query_points.shape[1])
+        chunk_pred = model(
+            geometry_grid=batch["geometry_grid"],
+            condition=batch["condition"],
+            query_points=query_points[:, start:end],
+            query_mask=None if query_mask is None else query_mask[:, start:end],
+        )
+        for key, value in chunk_pred.items():
+            chunks[key].append(value)
+    return {key: torch.cat(values, dim=1) for key, values in chunks.items()}
+
+
+def _slice_batch(batch: dict[str, Any], stop: int) -> dict[str, Any]:
+    def _slice_value(value: Any) -> Any:
+        if isinstance(value, torch.Tensor):
+            return value[:stop]
+        if isinstance(value, dict):
+            return {key: _slice_value(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return value[:stop]
+        if isinstance(value, tuple):
+            return value[:stop]
+        return value
+
+    return {key: _slice_value(value) for key, value in batch.items()}
 
 
 def evaluate_field_model(
@@ -84,28 +149,41 @@ def evaluate_field_model(
     loader: DataLoader,
     normalizer: FieldNormalizer,
     device: torch.device | str = "cpu",
+    max_samples: int | None = None,
+    query_chunk_size: int | None = None,
+    loss_weights: FieldLossWeights | dict[str, float] | None = None,
+    hotspot_top_fraction: float = 0.05,
 ) -> dict[str, float]:
     dev = torch.device(device)
     model.eval()
-    losses: list[float] = []
+    losses: list[dict[str, float]] = []
     metric_rows: list[dict[str, float]] = []
+    sample_count = 0
     with torch.no_grad():
         for batch in loader:
+            batch_size = int(batch["query_mask"].shape[0])
+            if max_samples is not None:
+                remaining = int(max_samples) - sample_count
+                if remaining <= 0:
+                    break
+                if batch_size > remaining:
+                    batch = _slice_batch(batch, remaining)
+                    batch_size = remaining
             batch = _move_batch(batch, dev)
-            pred_norm = model(
-                geometry_grid=batch["geometry_grid"],
-                condition=batch["condition"],
-                query_points=batch["query_points"],
-                query_mask=batch["query_mask"],
-            )
-            loss = field_mse_loss(
+            pred_norm = predict_field_model(model, batch, query_chunk_size=query_chunk_size)
+            loss = field_loss_components(
                 pred_norm,
                 batch["field_target"],
                 query_mask=batch["query_mask"],
                 point_weight=batch["point_weight"],
+                loss_weights=loss_weights,
+                hotspot_top_fraction=hotspot_top_fraction,
             )
-            losses.append(float(loss.detach().cpu()))
-            pred_raw = normalizer.denormalize_field_prediction({key: value.detach().cpu() for key, value in pred_norm.items()})
+            losses.append({key: float(value.detach().cpu()) for key, value in loss.items()})
+            pred_raw = normalizer.denormalize_field_prediction(
+                {key: value.detach().cpu() for key, value in pred_norm.items()},
+                condition=batch["condition_raw"].detach().cpu(),
+            )
             target_raw = {key: value.detach().cpu() for key, value in batch["field_target_raw"].items()}
             metric_rows.append(
                 field_metrics(
@@ -117,6 +195,7 @@ def evaluate_field_model(
                     query_points=batch["query_points_raw"].detach().cpu(),
                 )
             )
+            sample_count += batch_size
     if not metric_rows:
         raise ValueError("Cannot evaluate on an empty loader")
     count_keys = {"false_safe_count", "unsafe_count"}
@@ -132,7 +211,12 @@ def evaluate_field_model(
     unsafe_count = metrics.get("unsafe_count", 0.0)
     false_safe_count = metrics.get("false_safe_count", 0.0)
     metrics["false_safe_rate"] = float(false_safe_count / unsafe_count if unsafe_count > 0 else 0.0)
-    metrics["loss"] = float(sum(losses) / max(len(losses), 1))
+    loss_keys = losses[0].keys()
+    for key in loss_keys:
+        metrics[key] = float(sum(row[key] for row in losses) / max(len(losses), 1))
+    metrics["loss"] = float(metrics["loss_total"])
+    metrics["sample_count"] = float(sample_count)
+    metrics["max_samples"] = float(max_samples) if max_samples is not None else 0.0
     return metrics
 
 
@@ -147,7 +231,14 @@ def _write_history(path: Path, history: list[dict[str, float]]) -> None:
         writer.writerows(history)
 
 
-def _make_dataset(config: FieldTrainConfig, normalizer: FieldNormalizer | None, sample_ids: list[str] | None, query_count: int, random_sampling: bool) -> FieldDiskDataset:
+def _make_dataset(
+    config: FieldTrainConfig,
+    normalizer: FieldNormalizer | None,
+    sample_ids: list[str] | None,
+    query_count: int,
+    random_sampling: bool,
+    hotspot_query_count: int = 0,
+) -> FieldDiskDataset:
     return FieldDiskDataset(
         geometry_dir=config.geometry_dir,
         field_dir=config.field_dir,
@@ -157,8 +248,30 @@ def _make_dataset(config: FieldTrainConfig, normalizer: FieldNormalizer | None, 
         sample_ids=sample_ids,
         query_count=query_count,
         random_query_sampling=random_sampling,
+        sampling_policy=config.sampling_policy if random_sampling else "random",
+        hotspot_fraction=config.hotspot_fraction,
+        hotspot_top_fraction=config.hotspot_top_fraction,
+        hotspot_query_count=hotspot_query_count,
         seed=config.seed,
     )
+
+
+def _loss_weights_from_config(config: FieldTrainConfig) -> FieldLossWeights:
+    return FieldLossWeights(
+        u_r=config.loss_weight_ur,
+        u_z=config.loss_weight_uz,
+        sigma_vm=config.loss_weight_sigma_vm,
+        hotspot=config.loss_weight_hotspot,
+    )
+
+
+def _mean_loss_components(rows: list[dict[str, torch.Tensor]]) -> dict[str, float]:
+    if not rows:
+        return {key: 0.0 for key in ("loss_total", "loss_u_r", "loss_u_z", "loss_sigma_vm", "loss_hotspot")}
+    return {
+        key: float(sum(float(row[key].detach().cpu()) for row in rows) / len(rows))
+        for key in rows[0].keys()
+    }
 
 
 def train_field_fnogno(config: FieldTrainConfig) -> dict[str, Any]:
@@ -176,11 +289,18 @@ def train_field_fnogno(config: FieldTrainConfig) -> dict[str, Any]:
         seed=config.seed,
     )
     train_indices = [idx for idx, record in enumerate(base_dataset.records) if record.sample_id in set(train_ids)]
-    normalizer = fit_field_normalizer(base_dataset, train_indices)
+    normalizer = fit_field_normalizer(base_dataset, train_indices, field_scaling=config.field_scaling)
     normalizer_path = run_dir / "field_normalizer.json"
     normalizer.save(normalizer_path)
 
-    train_dataset = _make_dataset(config, normalizer=normalizer, sample_ids=train_ids, query_count=config.train_nq, random_sampling=True)
+    train_dataset = _make_dataset(
+        config,
+        normalizer=normalizer,
+        sample_ids=train_ids,
+        query_count=config.train_nq,
+        random_sampling=True,
+        hotspot_query_count=config.train_hotspot_nq,
+    )
     val_dataset = _make_dataset(config, normalizer=normalizer, sample_ids=val_ids, query_count=config.eval_nq, random_sampling=False)
     train_loader = DataLoader(train_dataset, batch_size=config.batch_size, shuffle=True)
     val_loader = DataLoader(val_dataset, batch_size=config.batch_size, shuffle=False)
@@ -201,34 +321,72 @@ def train_field_fnogno(config: FieldTrainConfig) -> dict[str, Any]:
     )
     model = build_field_fnogno(model_config).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=config.lr, weight_decay=config.weight_decay)
+    loss_weights = _loss_weights_from_config(config)
 
     config_payload = asdict(config)
     config_payload["model_config"] = model_config.to_dict()
     config_payload["resolved_backend"] = getattr(model, "backend", config.backend)
     config_payload["normalizer_path"] = str(normalizer_path)
+    config_payload["loss_weights"] = loss_weights.to_dict()
     (run_dir / "config.json").write_text(json.dumps(config_payload, indent=2, sort_keys=True), encoding="utf-8")
 
     history: list[dict[str, float]] = []
     best_val = float("inf")
     best_path = run_dir / "best_model.pt"
     for epoch in range(1, config.epochs + 1):
-        train_losses: list[float] = []
+        epoch_start = time.perf_counter()
+        train_loss_rows: list[dict[str, torch.Tensor]] = []
         for batch in train_loader:
-            loss = train_field_one_step(model, batch, optimizer, device=device)
-            train_losses.append(float(loss.cpu()))
-        val_metrics = evaluate_field_model(model, val_loader, normalizer=normalizer, device=device)
+            loss_row = train_field_one_step(
+                model,
+                batch,
+                optimizer,
+                device=device,
+                loss_weights=loss_weights,
+                hotspot_top_fraction=config.hotspot_top_fraction,
+                return_components=True,
+            )
+            train_loss_rows.append(loss_row)
+        train_losses = _mean_loss_components(train_loss_rows)
+        val_metrics = evaluate_field_model(
+            model,
+            val_loader,
+            normalizer=normalizer,
+            device=device,
+            loss_weights=loss_weights,
+            hotspot_top_fraction=config.hotspot_top_fraction,
+        )
+        epoch_time_sec = time.perf_counter() - epoch_start
         row = {
             "epoch": float(epoch),
-            "train_loss": float(sum(train_losses) / max(len(train_losses), 1)),
-            "val_loss": float(val_metrics["loss"]),
-            "val_weighted_rel_l2_u_r": float(val_metrics["weighted_rel_l2_u_r"]),
-            "val_weighted_rel_l2_u_z": float(val_metrics["weighted_rel_l2_u_z"]),
-            "val_weighted_rel_l2_sigma_vm": float(val_metrics["weighted_rel_l2_sigma_vm"]),
-            "val_false_safe_rate": float(val_metrics["false_safe_rate"]),
+            "train_loss": float(train_losses["loss_total"]),
+            "val_loss": float(val_metrics["loss_total"]),
+            "train_loss_total": float(train_losses["loss_total"]),
+            "train_loss_u_r": float(train_losses["loss_u_r"]),
+            "train_loss_u_z": float(train_losses["loss_u_z"]),
+            "train_loss_sigma_vm": float(train_losses["loss_sigma_vm"]),
+            "train_loss_hotspot": float(train_losses["loss_hotspot"]),
+            "val_loss_total": float(val_metrics["loss_total"]),
+            "val_loss_u_r": float(val_metrics["loss_u_r"]),
+            "val_loss_u_z": float(val_metrics["loss_u_z"]),
+            "val_loss_sigma_vm": float(val_metrics["loss_sigma_vm"]),
+            "val_loss_hotspot": float(val_metrics["loss_hotspot"]),
+            "weighted_rel_l2_u_r": float(val_metrics["weighted_rel_l2_u_r"]),
+            "weighted_rel_l2_u_z": float(val_metrics["weighted_rel_l2_u_z"]),
+            "weighted_rel_l2_sigma_vm": float(val_metrics["weighted_rel_l2_sigma_vm"]),
+            "max_vm_relative_error": float(val_metrics["max_vm_relative_error"]),
+            "max_u_relative_error": float(val_metrics["max_u_relative_error"]),
+            "false_safe_rate": float(val_metrics["false_safe_rate"]),
+            "hotspot_topk_recall_sigma_vm": float(val_metrics["hotspot_topk_recall_sigma_vm"]),
+            "hotspot_location_error": float(val_metrics["hotspot_location_error"]),
+            "learning_rate": float(optimizer.param_groups[0]["lr"]),
+            "epoch_time_sec": float(epoch_time_sec),
         }
         history.append(row)
-        if val_metrics["loss"] < best_val:
-            best_val = float(val_metrics["loss"])
+        _write_history(run_dir / "train_history.csv", history)
+        print(json.dumps(row, sort_keys=True), flush=True)
+        if val_metrics["loss_total"] < best_val:
+            best_val = float(val_metrics["loss_total"])
             torch.save(
                 {
                     "model_state_dict": model.state_dict(),
@@ -236,12 +394,21 @@ def train_field_fnogno(config: FieldTrainConfig) -> dict[str, Any]:
                     "resolved_backend": getattr(model, "backend", config.backend),
                     "normalizer_path": str(normalizer_path),
                     "target_keys": ["u_r", "u_z", "sigma_vm"],
+                    "field_scaling": config.field_scaling,
+                    "sampling_policy": config.sampling_policy,
+                    "loss_weights": loss_weights.to_dict(),
                 },
                 best_path,
             )
 
-    _write_history(run_dir / "train_history.csv", history)
-    final_metrics = evaluate_field_model(model, val_loader, normalizer=normalizer, device=device)
+    final_metrics = evaluate_field_model(
+        model,
+        val_loader,
+        normalizer=normalizer,
+        device=device,
+        loss_weights=loss_weights,
+        hotspot_top_fraction=config.hotspot_top_fraction,
+    )
     (run_dir / "metrics_val.json").write_text(json.dumps(final_metrics, indent=2, sort_keys=True), encoding="utf-8")
     return {
         "run_dir": str(run_dir),
@@ -254,10 +421,21 @@ def train_field_fnogno(config: FieldTrainConfig) -> dict[str, Any]:
     }
 
 
-def load_field_model_checkpoint(path: str | Path, device: torch.device | str = "cpu") -> torch.nn.Module:
-    checkpoint = torch.load(Path(path), map_location=torch.device(device), weights_only=True)
-    model = build_field_fnogno(checkpoint["model_config"])
-    model.load_state_dict(checkpoint["model_state_dict"])
+def load_field_model_checkpoint(
+    path: str | Path,
+    device: torch.device | str = "cpu",
+    backend: str | None = None,
+) -> torch.nn.Module:
+    checkpoint = torch.load(Path(path), map_location=torch.device(device), weights_only=False)
+    model_config = dict(checkpoint["model_config"])
+    if backend is not None and backend != "auto":
+        model_config["backend"] = backend
+    model = build_field_fnogno(model_config)
+    if backend == "neuralop" and getattr(model, "backend", None) != "neuralop":
+        raise RuntimeError("Requested backend='neuralop', but checkpoint model resolved to a different backend")
+    state_dict = dict(checkpoint["model_state_dict"])
+    state_dict.pop("_metadata", None)
+    model.load_state_dict(state_dict)
     model.to(torch.device(device))
     model.eval()
     return model

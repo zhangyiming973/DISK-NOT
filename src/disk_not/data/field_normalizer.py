@@ -12,6 +12,11 @@ from disk_not.data.geometry_dataset import build_base_geometry_grid
 
 EPS = 1.0e-8
 FIELD_KEYS: tuple[str, ...] = ("u_r", "u_z", "sigma_vm")
+FIELD_SCALING_STANDARD = "standard"
+FIELD_SCALING_PHYSICS_NORM = "physics_norm"
+FIELD_SCALING_CHOICES: tuple[str, ...] = (FIELD_SCALING_STANDARD, FIELD_SCALING_PHYSICS_NORM)
+_SIGMA_ALLOW_INDEX = CONDITION_KEYS.index("sigma_allow")
+_U_ALLOW_INDEX = CONDITION_KEYS.index("u_allow")
 
 
 @dataclass
@@ -26,6 +31,7 @@ class FieldNormalizer:
     field_std: dict[str, float] = field(default_factory=lambda: {key: 1.0 for key in FIELD_KEYS})
     condition_keys: list[str] = field(default_factory=lambda: list(CONDITION_KEYS))
     condition_defaults: dict[str, float] = field(default_factory=lambda: dict(DEFAULT_CONDITION))
+    field_scaling: str = FIELD_SCALING_STANDARD
     field_strategy: str = "standard_mean_std_si_v1"
     query_strategy: str = "global_minmax_to_0_1_v1"
 
@@ -61,18 +67,71 @@ class FieldNormalizer:
         hi = np.asarray(self.query_max, dtype=np.float32)
         return (pts * np.maximum(hi - lo, EPS) + lo).astype(np.float32)
 
-    def normalize_field_target(self, target: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
-        return {
-            key: ((np.asarray(target[key], dtype=np.float32) - float(self.field_mean[key])) / max(float(self.field_std[key]), EPS)).astype(np.float32)
-            for key in FIELD_KEYS
-        }
+    def _condition_allow_numpy(self, condition: Mapping[str, Any] | np.ndarray | None, key: str) -> np.ndarray | float:
+        if condition is None:
+            raise ValueError(f"field_scaling={self.field_scaling!r} requires raw condition values")
+        if isinstance(condition, Mapping):
+            canonical = canonicalize_condition(condition, defaults=self.condition_defaults)
+            return float(canonical["u_allow"] if key in ("u_r", "u_z") else canonical["sigma_allow"])
+        vec = np.asarray(condition, dtype=np.float32)
+        index = _U_ALLOW_INDEX if key in ("u_r", "u_z") else _SIGMA_ALLOW_INDEX
+        scale = vec[..., index]
+        return np.maximum(scale, EPS)
 
-    def denormalize_field_prediction(self, prediction: Mapping[str, Any]) -> dict[str, Any]:
+    def _condition_allow_like(self, condition: Any, key: str, value: Any) -> Any:
+        if condition is None:
+            raise ValueError(f"field_scaling={self.field_scaling!r} requires raw condition values")
+        if isinstance(condition, Mapping):
+            canonical = canonicalize_condition(condition, defaults=self.condition_defaults)
+            return float(canonical["u_allow"] if key in ("u_r", "u_z") else canonical["sigma_allow"])
+        index = _U_ALLOW_INDEX if key in ("u_r", "u_z") else _SIGMA_ALLOW_INDEX
+        if hasattr(value, "detach"):
+            import torch
+
+            cond = condition if isinstance(condition, torch.Tensor) else torch.as_tensor(condition)
+            scale = cond.to(device=value.device, dtype=value.dtype)[..., index].clamp_min(EPS)
+            while scale.ndim < value.ndim:
+                scale = scale.unsqueeze(-1)
+            return scale
+        scale_np = np.asarray(condition, dtype=np.float32)[..., index]
+        while scale_np.ndim < np.asarray(value).ndim:
+            scale_np = np.expand_dims(scale_np, axis=-1)
+        return np.maximum(scale_np, EPS)
+
+    def normalize_field_target(
+        self,
+        target: Mapping[str, np.ndarray],
+        condition: Mapping[str, Any] | np.ndarray | None = None,
+    ) -> dict[str, np.ndarray]:
+        if self.field_scaling == FIELD_SCALING_STANDARD:
+            return {
+                key: ((np.asarray(target[key], dtype=np.float32) - float(self.field_mean[key])) / max(float(self.field_std[key]), EPS)).astype(np.float32)
+                for key in FIELD_KEYS
+            }
+        if self.field_scaling == FIELD_SCALING_PHYSICS_NORM:
+            return {
+                key: (np.asarray(target[key], dtype=np.float32) / self._condition_allow_numpy(condition, key)).astype(np.float32)
+                for key in FIELD_KEYS
+            }
+        raise ValueError(f"Unsupported field_scaling: {self.field_scaling}")
+
+    def denormalize_field_prediction(
+        self,
+        prediction: Mapping[str, Any],
+        condition: Mapping[str, Any] | np.ndarray | Any | None = None,
+    ) -> dict[str, Any]:
         out: dict[str, Any] = {}
-        for key in FIELD_KEYS:
-            value = prediction[key]
-            out[key] = value * float(self.field_std[key]) + float(self.field_mean[key])
-        return out
+        if self.field_scaling == FIELD_SCALING_STANDARD:
+            for key in FIELD_KEYS:
+                value = prediction[key]
+                out[key] = value * float(self.field_std[key]) + float(self.field_mean[key])
+            return out
+        if self.field_scaling == FIELD_SCALING_PHYSICS_NORM:
+            for key in FIELD_KEYS:
+                value = prediction[key]
+                out[key] = value * self._condition_allow_like(condition, key, value)
+            return out
+        raise ValueError(f"Unsupported field_scaling: {self.field_scaling}")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -86,6 +145,7 @@ class FieldNormalizer:
             "query_max": self.query_max,
             "field_mean": self.field_mean,
             "field_std": self.field_std,
+            "field_scaling": self.field_scaling,
             "field_strategy": self.field_strategy,
             "query_strategy": self.query_strategy,
             "version": "field_normalizer_v1",
@@ -93,6 +153,10 @@ class FieldNormalizer:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "FieldNormalizer":
+        field_scaling = str(data.get("field_scaling", ""))
+        field_strategy = str(data.get("field_strategy", "standard_mean_std_si_v1"))
+        if not field_scaling:
+            field_scaling = FIELD_SCALING_PHYSICS_NORM if field_strategy == "physics_norm_v1" else FIELD_SCALING_STANDARD
         return cls(
             sdf_mean=float(data["sdf_mean"]),
             sdf_std=float(data["sdf_std"]),
@@ -104,7 +168,8 @@ class FieldNormalizer:
             query_max=[float(x) for x in data["query_max"]],
             field_mean={key: float(data["field_mean"][key]) for key in FIELD_KEYS},
             field_std={key: float(data["field_std"][key]) for key in FIELD_KEYS},
-            field_strategy=str(data.get("field_strategy", "standard_mean_std_si_v1")),
+            field_scaling=field_scaling,
+            field_strategy=field_strategy,
             query_strategy=str(data.get("query_strategy", "global_minmax_to_0_1_v1")),
         )
 
@@ -149,7 +214,10 @@ def fit_field_normalizer(
     dataset: Any,
     indices: Iterable[int] | None = None,
     max_points_per_sample: int | None = 8192,
+    field_scaling: str = FIELD_SCALING_STANDARD,
 ) -> FieldNormalizer:
+    if field_scaling not in FIELD_SCALING_CHOICES:
+        raise ValueError(f"field_scaling must be one of {FIELD_SCALING_CHOICES}, got {field_scaling!r}")
     selected = list(range(len(dataset))) if indices is None else list(indices)
     if not selected:
         raise ValueError("Cannot fit field normalizer on an empty dataset")
@@ -196,4 +264,6 @@ def fit_field_normalizer(
         query_max=query_max.astype(float).tolist(),
         field_mean={key: field_stats[key].mean for key in FIELD_KEYS},
         field_std={key: field_stats[key].std for key in FIELD_KEYS},
+        field_scaling=field_scaling,
+        field_strategy="physics_norm_v1" if field_scaling == FIELD_SCALING_PHYSICS_NORM else "standard_mean_std_si_v1",
     )

@@ -14,6 +14,9 @@ from disk_not.data.field_normalizer import FieldNormalizer
 from disk_not.data.geometry_dataset import append_condition_channels, build_base_geometry_grid, load_geometry_npz
 
 FIELD_KEYS: tuple[str, ...] = ("u_r", "u_z", "sigma_vm")
+SAMPLING_POLICY_RANDOM = "random"
+SAMPLING_POLICY_HOTSPOT_MIXED = "hotspot_mixed"
+SAMPLING_POLICY_CHOICES: tuple[str, ...] = (SAMPLING_POLICY_RANDOM, SAMPLING_POLICY_HOTSPOT_MIXED)
 
 
 @dataclass(frozen=True)
@@ -142,6 +145,11 @@ class FieldDiskDataset(Dataset):
         sample_ids: Sequence[str] | None = None,
         query_count: int | None = 2048,
         random_query_sampling: bool = True,
+        sampling_policy: str = SAMPLING_POLICY_RANDOM,
+        hotspot_fraction: float = 0.25,
+        hotspot_top_fraction: float = 0.10,
+        hotspot_query_count: int = 0,
+        hotspot_field_key: str = "sigma_vm",
         seed: int = 20260606,
     ) -> None:
         if manifest_csv is None:
@@ -159,6 +167,13 @@ class FieldDiskDataset(Dataset):
         self.normalizer = normalizer
         self.query_count = query_count
         self.random_query_sampling = random_query_sampling
+        if sampling_policy not in SAMPLING_POLICY_CHOICES:
+            raise ValueError(f"sampling_policy must be one of {SAMPLING_POLICY_CHOICES}, got {sampling_policy!r}")
+        self.sampling_policy = sampling_policy
+        self.hotspot_fraction = float(hotspot_fraction)
+        self.hotspot_top_fraction = float(hotspot_top_fraction)
+        self.hotspot_query_count = int(hotspot_query_count)
+        self.hotspot_field_key = str(hotspot_field_key)
         self.seed = int(seed)
 
     def __len__(self) -> int:
@@ -181,7 +196,12 @@ class FieldDiskDataset(Dataset):
             cells=cells,
         )
 
-    def _sample_indices(self, index: int, valid_indices: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def _sample_indices(
+        self,
+        index: int,
+        valid_indices: np.ndarray,
+        field_target: Mapping[str, np.ndarray] | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
         if self.query_count is None:
             mask = np.ones(valid_indices.shape[0], dtype=np.float32)
             return valid_indices, mask
@@ -189,11 +209,36 @@ class FieldDiskDataset(Dataset):
         if nq <= 0:
             raise ValueError("query_count must be positive or None")
         if self.random_query_sampling:
-            rng = np.random.default_rng()
+            rng = np.random.default_rng(self.seed + index)
+        else:
+            rng = np.random.default_rng(self.seed + index)
+
+        legacy_hotspot_nq = min(max(self.hotspot_query_count, 0), nq)
+        hotspot_nq = legacy_hotspot_nq
+        if hotspot_nq <= 0 and self.sampling_policy == SAMPLING_POLICY_HOTSPOT_MIXED:
+            hotspot_nq = int(round(nq * min(max(self.hotspot_fraction, 0.0), 1.0)))
+        hotspot_nq = min(max(hotspot_nq, 0), nq)
+        use_hotspot = self.sampling_policy == SAMPLING_POLICY_HOTSPOT_MIXED or legacy_hotspot_nq > 0
+        if self.random_query_sampling and use_hotspot and hotspot_nq > 0:
+            if field_target is None or self.hotspot_field_key not in field_target:
+                raise ValueError(f"hotspot field key not found: {self.hotspot_field_key}")
+            values = field_target[self.hotspot_field_key].reshape(-1)
+            valid_values = values[valid_indices]
+            top_fraction = min(max(self.hotspot_top_fraction, 0.0), 1.0)
+            top_count = min(max(1, int(np.ceil(valid_indices.shape[0] * top_fraction))), valid_indices.shape[0])
+            top_local = np.argpartition(valid_values, -top_count)[-top_count:]
+            top_indices = valid_indices[top_local]
+            replace_hot = top_indices.shape[0] < hotspot_nq
+            hotspot = rng.choice(top_indices, size=hotspot_nq, replace=replace_hot)
+            random_nq = nq - hotspot_nq
+            replace_random = valid_indices.shape[0] < random_nq
+            random_part = rng.choice(valid_indices, size=random_nq, replace=replace_random) if random_nq > 0 else np.empty(0, dtype=valid_indices.dtype)
+            sampled = np.concatenate([random_part, hotspot], axis=0)
+            rng.shuffle(sampled)
+        elif self.random_query_sampling:
             replace = valid_indices.shape[0] < nq
             sampled = rng.choice(valid_indices, size=min(nq, valid_indices.shape[0]) if not replace else nq, replace=replace)
         else:
-            rng = np.random.default_rng(self.seed + index)
             if valid_indices.shape[0] >= nq:
                 sampled = np.sort(rng.choice(valid_indices, size=nq, replace=False))
             else:
@@ -210,7 +255,7 @@ class FieldDiskDataset(Dataset):
         valid_indices = np.flatnonzero(raw.query_mask > 0)
         if valid_indices.size == 0:
             raise ValueError(f"{raw.sample_id}: no valid query points")
-        point_indices, sampled_mask = self._sample_indices(index, valid_indices)
+        point_indices, sampled_mask = self._sample_indices(index, valid_indices, raw.field_target)
         query_points = raw.query_points[point_indices]
         field_target = {key: value[point_indices] for key, value in raw.field_target.items()}
 
@@ -224,7 +269,7 @@ class FieldDiskDataset(Dataset):
             base_grid_norm = self.normalizer.normalize_base_geometry(base_grid)
             condition_norm = self.normalizer.normalize_condition(raw.condition_vector)
             query_points_norm = self.normalizer.normalize_query_points(query_points)
-            field_target_norm = self.normalizer.normalize_field_target(field_target)
+            field_target_norm = self.normalizer.normalize_field_target(field_target, condition=raw.condition_vector)
         geometry_grid = append_condition_channels(base_grid_norm, condition_norm)
         return {
             "sample_id": raw.sample_id,

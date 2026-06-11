@@ -32,6 +32,45 @@ class FieldFNOGNOConfig:
         return payload
 
 
+def _vectorized_segment_csr(
+    src: torch.Tensor,
+    indptr: torch.Tensor,
+    reduction: str,
+    use_scatter: bool = True,
+) -> torch.Tensor:
+    if reduction not in {"sum", "mean"}:
+        raise ValueError("reduce must be one of 'mean', 'sum'")
+    if indptr.ndim == 2:
+        indptr = indptr[0]
+    lengths = (indptr[1:] - indptr[:-1]).to(dtype=torch.long)
+    n_out = int(lengths.numel())
+    segment_ids = torch.repeat_interleave(torch.arange(n_out, device=src.device), lengths.to(src.device))
+    if src.ndim == 3:
+        out = src.new_zeros((src.shape[0], n_out, src.shape[-1]))
+        if segment_ids.numel() > 0:
+            out.index_add_(1, segment_ids, src)
+        if reduction == "mean":
+            denom = lengths.to(device=src.device, dtype=src.dtype).clamp_min(1).view(1, n_out, 1)
+            out = out / denom
+        return out
+    out = src.new_zeros((n_out, src.shape[-1]))
+    if segment_ids.numel() > 0:
+        out.index_add_(0, segment_ids, src)
+    if reduction == "mean":
+        denom = lengths.to(device=src.device, dtype=src.dtype).clamp_min(1).view(n_out, 1)
+        out = out / denom
+    return out
+
+
+def _patch_neuralop_segment_csr() -> None:
+    try:
+        import neuralop.layers.integral_transform as integral_transform
+    except Exception:
+        return
+    if getattr(integral_transform.segment_csr, "__name__", "") != "_vectorized_segment_csr":
+        integral_transform.segment_csr = _vectorized_segment_csr
+
+
 class NeuralOperatorFNOGNOAdapter(nn.Module):
     """Adapter from the disk field model API to neuralop.models.FNOGNO."""
 
@@ -41,6 +80,7 @@ class NeuralOperatorFNOGNOAdapter(nn.Module):
             from neuralop.models import FNOGNO
         except Exception as exc:  # pragma: no cover - depends on optional external package
             raise ImportError("neuraloperator is required for backend='neuralop'") from exc
+        _patch_neuralop_segment_csr()
         self.config = config
         self.model = FNOGNO(
             in_channels=config.in_channels,
