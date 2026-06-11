@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import csv
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
@@ -182,6 +183,18 @@ def load_condition_table(
         raise FileNotFoundError(f"Condition specs file not found: {condition_path}")
 
     by_sample_id: dict[str, dict[str, float]] = {}
+    if condition_path.suffix.lower() == ".csv":
+        with condition_path.open("r", encoding="utf-8", newline="") as f:
+            reader = csv.DictReader(f)
+            if "sample_id" not in (reader.fieldnames or []):
+                raise ValueError(f"{condition_path}: missing required sample_id column")
+            for row_no, row in enumerate(reader, start=2):
+                sample_id = row.get("sample_id")
+                if not sample_id:
+                    raise ValueError(f"Missing sample_id at {condition_path}:{row_no}")
+                by_sample_id[str(sample_id)] = canonicalize_condition(row, defaults=default_values)
+        return ConditionTable(by_sample_id=by_sample_id, defaults=default_values)
+
     with condition_path.open("r", encoding="utf-8") as f:
         for line_no, line in enumerate(f, start=1):
             line = line.strip()
