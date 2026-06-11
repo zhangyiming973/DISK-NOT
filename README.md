@@ -70,6 +70,10 @@ rpm,E,nu,rho,sigma_allow,u_allow
 
 The model consumes geometry NPZ files plus the condition vector:
 
+Geometry masks follow the project NPZ contract: missing `fixed_mask` and
+`forbidden_mask` are zero masks, while missing `design_mask` defaults to
+`solid_mask` rather than the full image or an empty mask.
+
 ```python
 from disk_not.api.scalar_not_predictor import load_scalar_predictor
 

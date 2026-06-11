@@ -145,11 +145,12 @@ semantic_mask > 0 -> solid_mask
 r_grid/z_grid in mm -> grid_rz in m
 ```
 
-Important decision from user instruction:
+Current corrected mask-default decision:
 
 ```text
-fixed_mask, forbidden_mask, design_mask are left empty when absent.
-They are not inferred from radius, semantic mask, or other geometry fields.
+fixed_mask and forbidden_mask are left empty when absent.
+design_mask defaults to the resolved solid_mask when absent.
+If a design_mask key is present, it is used as-is.
 ```
 
 Condition contract:
@@ -479,7 +480,7 @@ Tests cover:
 ```text
 standard geometry schema
 legacy GE90 NPZ schema
-empty missing masks
+empty missing fixed/forbidden masks; missing design_mask follows solid_mask
 dataset one-batch load
 model forward output shape
 one train step finite loss

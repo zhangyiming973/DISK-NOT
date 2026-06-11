@@ -28,8 +28,10 @@ semantic_mask
 r_grid, z_grid      mm, converted to m
 ```
 
-Missing `fixed_mask`, `forbidden_mask`, and `design_mask` are left as empty
-zero masks. They are not inferred from radius or semantic regions.
+Missing `fixed_mask` and `forbidden_mask` are left as empty zero masks.
+Missing `design_mask` defaults to `solid_mask`, so the whole resolved solid
+geometry is designable at the current stage. If future data includes explicit
+no-design regions, write `design_mask` into the NPZ and it will be used as-is.
 
 The scalar label CSV is:
 

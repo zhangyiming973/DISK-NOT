@@ -91,7 +91,8 @@ def load_geometry_npz(path: str | Path) -> GeometrySample:
 
     Standard NPZ files are assumed to store SI units. The GE90 files in this
     project store ``r_grid`` and ``z_grid`` in mm, so they are converted to m.
-    Missing optional masks are intentionally kept empty.
+    Missing fixed/forbidden masks are kept empty. Missing design_mask defaults
+    to the resolved solid geometry mask.
     """
 
     npz_path = Path(path)
@@ -125,7 +126,10 @@ def load_geometry_npz(path: str | Path) -> GeometrySample:
 
     fixed_mask = _optional_mask(data, "fixed_mask", shape, npz_path)
     forbidden_mask = _optional_mask(data, "forbidden_mask", shape, npz_path)
-    design_mask = _optional_mask(data, "design_mask", shape, npz_path)
+    if "design_mask" in data:
+        design_mask = _optional_mask(data, "design_mask", shape, npz_path)
+    else:
+        design_mask = solid_mask.copy()
 
     if "grid_rz" in data:
         grid_rz = np.asarray(data["grid_rz"], dtype=np.float32)
@@ -189,4 +193,3 @@ def append_condition_channels(base_grid: np.ndarray, condition: np.ndarray) -> n
     _, height, width = base_grid.shape
     cond_grid = np.broadcast_to(cond[:, None, None], (cond.shape[0], height, width))
     return np.concatenate([base_grid, cond_grid.astype(np.float32)], axis=0)
-
