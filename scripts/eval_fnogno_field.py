@@ -15,13 +15,13 @@ sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 from disk_not.data.field_dataset import FieldDiskDataset
 from disk_not.data.field_normalizer import load_field_normalizer
-from disk_not.train.train_field_fnogno import evaluate_field_model, load_field_model_checkpoint
+from disk_not.train.train_field_fnogno import FIELD_MODEL_CHOICES, evaluate_field_model, load_field_model_checkpoint
 
 DEFAULT_FEM_ROOT = "GE90HPTSTG1_1000/data/not_fem/ge90_pdf_axisym_boremean_all_geometry_jobs20"
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Evaluate FNOGNO/FNOGNO-style disk field NOT baseline")
+    parser = argparse.ArgumentParser(description="Evaluate disk field NOT baseline")
     parser.add_argument("--geometry-dir", default=f"{DEFAULT_FEM_ROOT}/geometry_npz")
     parser.add_argument("--field-dir", default=f"{DEFAULT_FEM_ROOT}/fe_field")
     parser.add_argument("--manifest-csv", default=f"{DEFAULT_FEM_ROOT}/manifest.csv")
@@ -33,6 +33,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--full-query", action="store_true")
     parser.add_argument("--max-samples", type=int, default=None)
     parser.add_argument("--query-chunk-size", type=int, default=None)
+    parser.add_argument("--model", choices=FIELD_MODEL_CHOICES, default=None)
     parser.add_argument("--backend", choices=["auto", "neuralop", "fallback"], default="auto")
     parser.add_argument("--loss-weight-ur", type=float, default=1.0)
     parser.add_argument("--loss-weight-uz", type=float, default=0.5)
@@ -61,7 +62,7 @@ def main() -> None:
             raise ValueError("--max-samples must be positive when provided")
         dataset = Subset(dataset, range(min(args.max_samples, len(dataset))))
     loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=False)
-    model = load_field_model_checkpoint(args.checkpoint, device=args.device, backend=args.backend)
+    model = load_field_model_checkpoint(args.checkpoint, device=args.device, backend=args.backend, model=args.model)
     if args.backend == "neuralop" and getattr(model, "backend", None) != "neuralop":
         raise RuntimeError("Requested backend='neuralop', but loaded model did not resolve to neuralop")
     metrics = evaluate_field_model(
@@ -80,10 +81,12 @@ def main() -> None:
         hotspot_top_fraction=args.hotspot_top_fraction,
     )
     metrics["backend"] = getattr(model, "backend", args.backend)
+    metrics["model"] = args.model or "checkpoint"
     metrics["field_scaling"] = normalizer.field_scaling
     metrics["full_query"] = bool(args.full_query)
     metrics["eval_nq"] = float(args.eval_nq)
     metrics["query_chunk_size"] = float(args.query_chunk_size) if args.query_chunk_size is not None else 0.0
+    metrics["peak_gpu_memory"] = float(torch.cuda.max_memory_allocated(torch.device(args.device)) / (1024.0 * 1024.0)) if torch.device(args.device).type == "cuda" else 0.0
     output = Path(args.output_json)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(metrics, indent=2, sort_keys=True), encoding="utf-8")

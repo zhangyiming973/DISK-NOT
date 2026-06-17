@@ -16,6 +16,11 @@ from disk_not.data.split_builder import build_or_load_random_split
 from disk_not.eval.field_metrics import field_metrics
 from disk_not.losses.field_loss import FieldLossWeights, field_loss_components, field_mse_loss
 from disk_not.models.field_fnogno import FieldFNOGNOConfig, build_field_fnogno
+from disk_not.models.field_gino import FieldGINOConfig, build_gino_not
+
+FIELD_MODEL_FNOGNO = "fnogno"
+FIELD_MODEL_GINO = "gino"
+FIELD_MODEL_CHOICES: tuple[str, ...] = (FIELD_MODEL_FNOGNO, FIELD_MODEL_GINO)
 
 
 @dataclass(frozen=True)
@@ -44,6 +49,7 @@ class FieldTrainConfig:
     loss_weight_uz: float = 0.5
     loss_weight_sigma_vm: float = 2.0
     loss_weight_hotspot: float = 0.0
+    model: str = FIELD_MODEL_FNOGNO
     backend: str = "auto"
     hidden_channels: int = 32
     encoder_layers: int = 4
@@ -53,6 +59,14 @@ class FieldTrainConfig:
     fno_n_layers: int = 3
     gno_radius: float = 0.075
     dropout: float = 0.0
+    gino_latent_grid_size: int = 32
+    gino_in_radius: float = 0.03
+    gino_out_radius: float = 0.03
+    gino_hidden_channels: int = 32
+    gino_n_layers: int = 4
+    gino_n_modes: int = 16
+    gino_use_open3d: bool = False
+    gino_use_torch_scatter: bool = False
 
 
 def _move_value(value: Any, device: torch.device) -> Any:
@@ -274,6 +288,56 @@ def _mean_loss_components(rows: list[dict[str, torch.Tensor]]) -> dict[str, floa
     }
 
 
+def _build_field_model_from_config(
+    config: FieldTrainConfig,
+    in_channels: int,
+    condition_dim: int,
+) -> tuple[torch.nn.Module, dict[str, Any]]:
+    model_name = config.model.lower()
+    if model_name not in FIELD_MODEL_CHOICES:
+        raise ValueError(f"model must be one of {FIELD_MODEL_CHOICES}, got {config.model!r}")
+    if model_name == FIELD_MODEL_GINO:
+        model_config = FieldGINOConfig(
+            in_channels=in_channels,
+            condition_dim=condition_dim,
+            latent_grid_size=config.gino_latent_grid_size,
+            in_gno_radius=config.gino_in_radius,
+            out_gno_radius=config.gino_out_radius,
+            fno_hidden_channels=config.gino_hidden_channels,
+            fno_n_layers=config.gino_n_layers,
+            fno_n_modes=(config.gino_n_modes, config.gino_n_modes),
+            gno_use_open3d=config.gino_use_open3d,
+            gno_use_torch_scatter=config.gino_use_torch_scatter,
+        )
+        return build_gino_not(model_config), model_config.to_dict()
+
+    model_config = FieldFNOGNOConfig(
+        in_channels=in_channels,
+        condition_dim=condition_dim,
+        backend=config.backend,
+        fno_hidden_channels=config.fno_hidden_channels,
+        fno_n_layers=config.fno_n_layers,
+        gno_radius=config.gno_radius,
+        fallback_hidden_channels=config.hidden_channels,
+        fallback_encoder_layers=config.encoder_layers,
+        fallback_decoder_hidden_dim=config.decoder_hidden_dim,
+        fallback_decoder_layers=config.decoder_layers,
+        dropout=config.dropout,
+    )
+    return build_field_fnogno(model_config), model_config.to_dict()
+
+
+def _reset_peak_memory(device: torch.device) -> None:
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+
+
+def _peak_memory_mb(device: torch.device) -> float:
+    if device.type != "cuda":
+        return 0.0
+    return float(torch.cuda.max_memory_allocated(device) / (1024.0 * 1024.0))
+
+
 def train_field_fnogno(config: FieldTrainConfig) -> dict[str, Any]:
     torch.manual_seed(config.seed)
     device = torch.device(config.device)
@@ -306,25 +370,18 @@ def train_field_fnogno(config: FieldTrainConfig) -> dict[str, Any]:
     val_loader = DataLoader(val_dataset, batch_size=config.batch_size, shuffle=False)
 
     first_item = train_dataset[0]
-    model_config = FieldFNOGNOConfig(
+    model, model_config_payload = _build_field_model_from_config(
+        config,
         in_channels=int(first_item["geometry_grid"].shape[0]),
         condition_dim=int(first_item["condition"].shape[0]),
-        backend=config.backend,
-        fno_hidden_channels=config.fno_hidden_channels,
-        fno_n_layers=config.fno_n_layers,
-        gno_radius=config.gno_radius,
-        fallback_hidden_channels=config.hidden_channels,
-        fallback_encoder_layers=config.encoder_layers,
-        fallback_decoder_hidden_dim=config.decoder_hidden_dim,
-        fallback_decoder_layers=config.decoder_layers,
-        dropout=config.dropout,
     )
-    model = build_field_fnogno(model_config).to(device)
+    model = model.to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=config.lr, weight_decay=config.weight_decay)
     loss_weights = _loss_weights_from_config(config)
 
     config_payload = asdict(config)
-    config_payload["model_config"] = model_config.to_dict()
+    config_payload["model"] = config.model.lower()
+    config_payload["model_config"] = model_config_payload
     config_payload["resolved_backend"] = getattr(model, "backend", config.backend)
     config_payload["normalizer_path"] = str(normalizer_path)
     config_payload["loss_weights"] = loss_weights.to_dict()
@@ -335,6 +392,7 @@ def train_field_fnogno(config: FieldTrainConfig) -> dict[str, Any]:
     best_path = run_dir / "best_model.pt"
     for epoch in range(1, config.epochs + 1):
         epoch_start = time.perf_counter()
+        _reset_peak_memory(device)
         train_loss_rows: list[dict[str, torch.Tensor]] = []
         for batch in train_loader:
             loss_row = train_field_one_step(
@@ -381,6 +439,7 @@ def train_field_fnogno(config: FieldTrainConfig) -> dict[str, Any]:
             "hotspot_location_error": float(val_metrics["hotspot_location_error"]),
             "learning_rate": float(optimizer.param_groups[0]["lr"]),
             "epoch_time_sec": float(epoch_time_sec),
+            "peak_gpu_memory": _peak_memory_mb(device),
         }
         history.append(row)
         _write_history(run_dir / "train_history.csv", history)
@@ -390,7 +449,8 @@ def train_field_fnogno(config: FieldTrainConfig) -> dict[str, Any]:
             torch.save(
                 {
                     "model_state_dict": model.state_dict(),
-                    "model_config": model_config.to_dict(),
+                    "model": config.model.lower(),
+                    "model_config": model_config_payload,
                     "resolved_backend": getattr(model, "backend", config.backend),
                     "normalizer_path": str(normalizer_path),
                     "target_keys": ["u_r", "u_z", "sigma_vm"],
@@ -409,6 +469,7 @@ def train_field_fnogno(config: FieldTrainConfig) -> dict[str, Any]:
         loss_weights=loss_weights,
         hotspot_top_fraction=config.hotspot_top_fraction,
     )
+    final_metrics["peak_gpu_memory"] = _peak_memory_mb(device)
     (run_dir / "metrics_val.json").write_text(json.dumps(final_metrics, indent=2, sort_keys=True), encoding="utf-8")
     return {
         "run_dir": str(run_dir),
@@ -425,17 +486,24 @@ def load_field_model_checkpoint(
     path: str | Path,
     device: torch.device | str = "cpu",
     backend: str | None = None,
+    model: str | None = None,
 ) -> torch.nn.Module:
     checkpoint = torch.load(Path(path), map_location=torch.device(device), weights_only=False)
     model_config = dict(checkpoint["model_config"])
-    if backend is not None and backend != "auto":
-        model_config["backend"] = backend
-    model = build_field_fnogno(model_config)
-    if backend == "neuralop" and getattr(model, "backend", None) != "neuralop":
+    model_name = (model or checkpoint.get("model") or FIELD_MODEL_FNOGNO).lower()
+    if model_name == FIELD_MODEL_GINO:
+        if "fno_n_modes" in model_config:
+            model_config["fno_n_modes"] = tuple(model_config["fno_n_modes"])
+        loaded_model = build_gino_not(model_config)
+    else:
+        if backend is not None and backend != "auto":
+            model_config["backend"] = backend
+        loaded_model = build_field_fnogno(model_config)
+    if backend == "neuralop" and getattr(loaded_model, "backend", None) != "neuralop":
         raise RuntimeError("Requested backend='neuralop', but checkpoint model resolved to a different backend")
     state_dict = dict(checkpoint["model_state_dict"])
     state_dict.pop("_metadata", None)
-    model.load_state_dict(state_dict)
-    model.to(torch.device(device))
-    model.eval()
-    return model
+    loaded_model.load_state_dict(state_dict)
+    loaded_model.to(torch.device(device))
+    loaded_model.eval()
+    return loaded_model
