@@ -35,6 +35,7 @@ runs/*
 *.pt
 *.pth
 *.ckpt
+*.zip
 
 # Local editor and OS noise.
 .DS_Store
