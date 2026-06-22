@@ -59,8 +59,9 @@ class FieldNotPredictor:
 def load_field_predictor(
     checkpoint_path: str | Path,
     normalizer_path: str | Path,
+    backend: str | None = None,
     device: torch.device | str = "cpu",
 ) -> FieldNotPredictor:
-    model = load_field_model_checkpoint(checkpoint_path, device=device)
+    model = load_field_model_checkpoint(checkpoint_path, device=device, backend=backend)
     normalizer = load_field_normalizer(normalizer_path)
     return FieldNotPredictor(model=model, normalizer=normalizer, device=device)

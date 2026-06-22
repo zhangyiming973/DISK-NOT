@@ -9,7 +9,7 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
-from disk_not.train.train_field_fnogno import FieldTrainConfig, train_field_fnogno
+from disk_not.train.train_field_fnogno import FieldTrainConfig, load_field_train_config, train_field_fnogno
 
 
 DEFAULT_FEM_ROOT = "GE90HPTSTG1_1000/data/not_fem/ge90_pdf_axisym_boremean_all_geometry_jobs20"
@@ -17,6 +17,7 @@ DEFAULT_FEM_ROOT = "GE90HPTSTG1_1000/data/not_fem/ge90_pdf_axisym_boremean_all_g
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Train FNOGNO/FNOGNO-style disk field NOT smoke baseline")
+    parser.add_argument("--config", default=None, help="Optional JSON FieldTrainConfig path")
     parser.add_argument("--geometry-dir", default=f"{DEFAULT_FEM_ROOT}/geometry_npz")
     parser.add_argument("--field-dir", default=f"{DEFAULT_FEM_ROOT}/fe_field")
     parser.add_argument("--manifest-csv", default=f"{DEFAULT_FEM_ROOT}/manifest.csv")
@@ -53,43 +54,63 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def _provided_cli_options(argv: list[str]) -> set[str]:
+    provided: set[str] = set()
+    for arg in argv:
+        if not arg.startswith("--"):
+            continue
+        key = arg[2:].split("=", 1)[0].replace("-", "_")
+        if key != "config":
+            provided.add(key)
+    return provided
+
+
+def _config_from_args(args: argparse.Namespace, provided: set[str]) -> FieldTrainConfig:
+    values = {
+        "geometry_dir": args.geometry_dir,
+        "field_dir": args.field_dir,
+        "manifest_csv": args.manifest_csv,
+        "condition_specs_path": args.condition_specs,
+        "split_dir": args.split_dir,
+        "run_dir": args.run_dir,
+        "epochs": args.epochs,
+        "batch_size": args.batch_size,
+        "lr": args.lr,
+        "weight_decay": args.weight_decay,
+        "val_fraction": args.val_fraction,
+        "seed": args.seed,
+        "device": args.device,
+        "train_nq": args.train_nq,
+        "eval_nq": args.eval_nq,
+        "train_hotspot_nq": args.train_hotspot_nq,
+        "field_scaling": args.field_scaling,
+        "sampling_policy": args.sampling_policy,
+        "hotspot_fraction": args.hotspot_fraction,
+        "hotspot_top_fraction": args.hotspot_top_fraction,
+        "loss_weight_ur": args.loss_weight_ur,
+        "loss_weight_uz": args.loss_weight_uz,
+        "loss_weight_sigma_vm": args.loss_weight_sigma_vm,
+        "loss_weight_hotspot": args.loss_weight_hotspot,
+        "backend": args.backend,
+        "hidden_channels": args.hidden_channels,
+        "encoder_layers": args.encoder_layers,
+        "decoder_hidden_dim": args.decoder_hidden_dim,
+        "decoder_layers": args.decoder_layers,
+        "fno_hidden_channels": args.fno_hidden_channels,
+        "fno_n_layers": args.fno_n_layers,
+        "gno_radius": args.gno_radius,
+        "dropout": args.dropout,
+    }
+    if args.config:
+        key_map = {"condition_specs": "condition_specs_path"}
+        overrides = {key_map.get(key, key): values[key_map.get(key, key)] for key in provided}
+        return load_field_train_config(args.config, overrides=overrides)
+    return FieldTrainConfig(**values)
+
+
 def main() -> None:
     args = parse_args()
-    config = FieldTrainConfig(
-        geometry_dir=args.geometry_dir,
-        field_dir=args.field_dir,
-        manifest_csv=args.manifest_csv,
-        condition_specs_path=args.condition_specs,
-        split_dir=args.split_dir,
-        run_dir=args.run_dir,
-        epochs=args.epochs,
-        batch_size=args.batch_size,
-        lr=args.lr,
-        weight_decay=args.weight_decay,
-        val_fraction=args.val_fraction,
-        seed=args.seed,
-        device=args.device,
-        train_nq=args.train_nq,
-        eval_nq=args.eval_nq,
-        train_hotspot_nq=args.train_hotspot_nq,
-        field_scaling=args.field_scaling,
-        sampling_policy=args.sampling_policy,
-        hotspot_fraction=args.hotspot_fraction,
-        hotspot_top_fraction=args.hotspot_top_fraction,
-        loss_weight_ur=args.loss_weight_ur,
-        loss_weight_uz=args.loss_weight_uz,
-        loss_weight_sigma_vm=args.loss_weight_sigma_vm,
-        loss_weight_hotspot=args.loss_weight_hotspot,
-        backend=args.backend,
-        hidden_channels=args.hidden_channels,
-        encoder_layers=args.encoder_layers,
-        decoder_hidden_dim=args.decoder_hidden_dim,
-        decoder_layers=args.decoder_layers,
-        fno_hidden_channels=args.fno_hidden_channels,
-        fno_n_layers=args.fno_n_layers,
-        gno_radius=args.gno_radius,
-        dropout=args.dropout,
-    )
+    config = _config_from_args(args, _provided_cli_options(sys.argv[1:]))
     result = train_field_fnogno(config)
     print(json.dumps(result, indent=2, sort_keys=True))
 

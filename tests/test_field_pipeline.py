@@ -14,12 +14,18 @@ from torch.utils.data import DataLoader
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
-from disk_not.api.field_not_predictor import FieldNotPredictor
+from disk_not.api.field_not_predictor import FieldNotPredictor, load_field_predictor
 from disk_not.data.field_dataset import FieldDiskDataset
 from disk_not.data.field_normalizer import fit_field_normalizer
 from disk_not.losses.field_loss import field_loss_components, field_mse_loss
 from disk_not.models.field_fnogno import FieldFNOGNOConfig, build_field_fnogno
-from disk_not.train.train_field_fnogno import evaluate_field_model, predict_field_model, train_field_one_step
+from disk_not.train.train_field_fnogno import (
+    FieldTrainConfig,
+    evaluate_field_model,
+    load_field_train_config,
+    predict_field_model,
+    train_field_one_step,
+)
 
 
 def _write_field_fixture(root: Path, n: int = 4) -> tuple[Path, Path, Path, Path]:
@@ -378,6 +384,230 @@ class FieldPipelineTest(unittest.TestCase):
             self.assertEqual(pred["u_r"].shape, (8, 1))
             self.assertEqual(pred["u_z"].shape, (8, 1))
             self.assertEqual(pred["sigma_vm"].shape, (8, 1))
+
+    def test_load_field_predictor_accepts_backend(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            geometry_dir, field_dir, manifest_csv, condition_csv = _write_field_fixture(Path(tmp))
+            base = FieldDiskDataset(geometry_dir, field_dir, manifest_csv, condition_csv, query_count=8, random_query_sampling=False)
+            normalizer = fit_field_normalizer(base, max_points_per_sample=None)
+            normalizer_path = Path(tmp) / "field_normalizer.json"
+            normalizer.save(normalizer_path)
+            item = FieldDiskDataset(
+                geometry_dir,
+                field_dir,
+                manifest_csv,
+                condition_csv,
+                normalizer=normalizer,
+                query_count=8,
+                random_query_sampling=False,
+            )[0]
+            model = build_field_fnogno(
+                FieldFNOGNOConfig(
+                    in_channels=item["geometry_grid"].shape[0],
+                    condition_dim=item["condition"].shape[0],
+                    backend="fallback",
+                    fallback_hidden_channels=8,
+                    fallback_encoder_layers=2,
+                    fallback_decoder_hidden_dim=16,
+                )
+            )
+            checkpoint_path = Path(tmp) / "best_model.pt"
+            torch.save(
+                {
+                    "model_state_dict": model.state_dict(),
+                    "model_config": model.config.to_dict(),
+                    "resolved_backend": "fallback",
+                    "target_keys": ["u_r", "u_z", "sigma_vm"],
+                },
+                checkpoint_path,
+            )
+            predictor = load_field_predictor(checkpoint_path, normalizer_path, backend="fallback", device="cpu")
+            self.assertEqual(getattr(predictor.model, "backend", None), "fallback")
+
+    def test_load_field_predictor_uses_checkpoint_resolved_backend_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            geometry_dir, field_dir, manifest_csv, condition_csv = _write_field_fixture(Path(tmp))
+            base = FieldDiskDataset(geometry_dir, field_dir, manifest_csv, condition_csv, query_count=8, random_query_sampling=False)
+            normalizer = fit_field_normalizer(base, max_points_per_sample=None)
+            normalizer_path = Path(tmp) / "field_normalizer.json"
+            normalizer.save(normalizer_path)
+            item = FieldDiskDataset(
+                geometry_dir,
+                field_dir,
+                manifest_csv,
+                condition_csv,
+                normalizer=normalizer,
+                query_count=8,
+                random_query_sampling=False,
+            )[0]
+            model = build_field_fnogno(
+                FieldFNOGNOConfig(
+                    in_channels=item["geometry_grid"].shape[0],
+                    condition_dim=item["condition"].shape[0],
+                    backend="fallback",
+                    fallback_hidden_channels=8,
+                    fallback_encoder_layers=2,
+                    fallback_decoder_hidden_dim=16,
+                )
+            )
+            checkpoint_path = Path(tmp) / "best_model.pt"
+            model_config = model.config.to_dict()
+            model_config["backend"] = "auto"
+            torch.save(
+                {
+                    "model_state_dict": model.state_dict(),
+                    "model_config": model_config,
+                    "resolved_backend": "fallback",
+                    "target_keys": ["u_r", "u_z", "sigma_vm"],
+                },
+                checkpoint_path,
+            )
+            predictor = load_field_predictor(checkpoint_path, normalizer_path, device="cpu")
+            self.assertEqual(getattr(predictor.model, "backend", None), "fallback")
+
+    def test_field_train_config_loads_from_json_and_overrides(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / "config.json"
+            config_path.write_text(
+                json.dumps(
+                    {
+                        "geometry_dir": "geom",
+                        "field_dir": "field",
+                        "manifest_csv": "manifest.csv",
+                        "condition_specs_path": "conditions.csv",
+                        "split_dir": "split",
+                        "run_dir": "run",
+                        "epochs": 20,
+                        "batch_size": 4,
+                        "backend": "neuralop",
+                        "loss_weight_sigma_vm": 3.0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            config = load_field_train_config(config_path, overrides={"epochs": 1, "backend": "fallback"})
+            self.assertIsInstance(config, FieldTrainConfig)
+            self.assertEqual(config.epochs, 1)
+            self.assertEqual(config.batch_size, 4)
+            self.assertEqual(config.backend, "fallback")
+            self.assertEqual(config.loss_weight_sigma_vm, 3.0)
+
+    def test_train_cli_overrides_config_value(self) -> None:
+        import scripts.train_fnogno_field_smoke as train_script
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / "config.json"
+            config_path.write_text(
+                json.dumps(
+                    {
+                        "geometry_dir": "geom",
+                        "field_dir": "field",
+                        "manifest_csv": "manifest.csv",
+                        "condition_specs_path": "conditions.csv",
+                        "split_dir": "split",
+                        "run_dir": "run",
+                        "epochs": 20,
+                        "backend": "neuralop",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            old_argv = sys.argv[:]
+            try:
+                sys.argv = ["train_fnogno_field_smoke.py", "--config", str(config_path), "--epochs", "3", "--backend", "fallback"]
+                args = train_script.parse_args()
+                config = train_script._config_from_args(args, train_script._provided_cli_options(sys.argv[1:]))
+            finally:
+                sys.argv = old_argv
+            self.assertEqual(config.epochs, 3)
+            self.assertEqual(config.backend, "fallback")
+            self.assertEqual(config.run_dir, "run")
+
+    def test_field_metrics_false_safe_uses_safety_factor_and_false_reject(self) -> None:
+        from disk_not.eval.field_metrics import field_metrics
+
+        pred = {
+            "u_r": torch.zeros((2, 2, 1)),
+            "u_z": torch.zeros((2, 2, 1)),
+            "sigma_vm": torch.tensor([[[45.0], [40.0]], [[60.0], [55.0]]]),
+        }
+        target = {
+            "u_r": torch.zeros((2, 2, 1)),
+            "u_z": torch.zeros((2, 2, 1)),
+            "sigma_vm": torch.tensor([[[60.0], [10.0]], [[40.0], [20.0]]]),
+        }
+        condition_raw = torch.tensor(
+            [
+                [100.0, 200.0, 0.29, 7800.0, 100.0, 0.001, 2.0],
+                [100.0, 200.0, 0.29, 7800.0, 100.0, 0.001, 2.0],
+            ]
+        )
+        metrics = field_metrics(pred, target, query_mask=torch.ones((2, 2)), condition_raw=condition_raw)
+        self.assertEqual(metrics["unsafe_count"], 1.0)
+        self.assertEqual(metrics["false_safe_count"], 1.0)
+        self.assertEqual(metrics["safe_count"], 1.0)
+        self.assertEqual(metrics["false_reject_count"], 1.0)
+        self.assertEqual(metrics["false_safe_rate"], 1.0)
+        self.assertEqual(metrics["false_reject_rate"], 1.0)
+        self.assertAlmostEqual(metrics["max_vm_margin_true"], -10.0)
+        self.assertAlmostEqual(metrics["max_vm_margin_pred"], -10.0)
+
+    def test_field_metrics_padding_extreme_values_do_not_affect_metrics(self) -> None:
+        from disk_not.eval.field_metrics import field_metrics
+
+        pred = {
+            "u_r": torch.tensor([[[0.0], [99999.0]]]),
+            "u_z": torch.tensor([[[0.0], [99999.0]]]),
+            "sigma_vm": torch.tensor([[[40.0], [1.0e12]]]),
+        }
+        target = {
+            "u_r": torch.tensor([[[0.0], [-99999.0]]]),
+            "u_z": torch.tensor([[[0.0], [-99999.0]]]),
+            "sigma_vm": torch.tensor([[[40.0], [-1.0e12]]]),
+        }
+        condition_raw = torch.tensor([[100.0, 200.0, 0.29, 7800.0, 100.0, 0.001]])
+        metrics = field_metrics(
+            pred,
+            target,
+            query_mask=torch.tensor([[1.0, 0.0]]),
+            condition_raw=condition_raw,
+            query_points=torch.tensor([[[0.0, 0.0], [1.0, 1.0]]]),
+        )
+        self.assertEqual(metrics["max_vm_relative_error"], 0.0)
+        self.assertEqual(metrics["hotspot_topk_recall_sigma_vm"], 1.0)
+        self.assertEqual(metrics["false_safe_count"], 0.0)
+
+    def test_field_metrics_all_zero_query_mask_raises(self) -> None:
+        from disk_not.eval.field_metrics import field_metrics
+
+        field = {
+            "u_r": torch.zeros((1, 2, 1)),
+            "u_z": torch.zeros((1, 2, 1)),
+            "sigma_vm": torch.zeros((1, 2, 1)),
+        }
+        with self.assertRaisesRegex(ValueError, "query_mask"):
+            field_metrics(field, field, query_mask=torch.zeros((1, 2)))
+
+    @unittest.skipUnless(__import__("importlib").util.find_spec("neuralop") is not None, "neuralop is not installed")
+    def test_neuralop_fnogno_forward_shape_tiny(self) -> None:
+        model = build_field_fnogno(
+            FieldFNOGNOConfig(
+                in_channels=13,
+                condition_dim=6,
+                backend="neuralop",
+                fno_hidden_channels=4,
+                fno_n_layers=1,
+                fno_n_modes=(4, 4),
+                gno_radius=2.0,
+            )
+        )
+        geometry_grid = torch.randn(1, 13, 4, 4)
+        condition = torch.randn(1, 6)
+        query_points = torch.rand(1, 3, 2)
+        pred = model(geometry_grid, condition, query_points)
+        self.assertEqual(pred["u_r"].shape, (1, 3, 1))
+        self.assertEqual(pred["u_z"].shape, (1, 3, 1))
+        self.assertEqual(pred["sigma_vm"].shape, (1, 3, 1))
 
 
 if __name__ == "__main__":

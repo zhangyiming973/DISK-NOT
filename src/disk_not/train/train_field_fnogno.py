@@ -3,7 +3,7 @@ from __future__ import annotations
 import csv
 import json
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import MISSING, asdict, dataclass, fields
 from pathlib import Path
 from typing import Any
 
@@ -53,6 +53,33 @@ class FieldTrainConfig:
     fno_n_layers: int = 3
     gno_radius: float = 0.075
     dropout: float = 0.0
+
+
+def load_field_train_config(
+    path: str | Path,
+    overrides: dict[str, Any] | None = None,
+) -> FieldTrainConfig:
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("Field train config JSON must contain an object")
+    valid_fields = {field.name: field for field in fields(FieldTrainConfig)}
+    unknown = sorted(set(data) - set(valid_fields))
+    if unknown:
+        raise ValueError(f"Unknown FieldTrainConfig keys: {unknown}")
+    merged: dict[str, Any] = {}
+    for name, field in valid_fields.items():
+        if name in data:
+            merged[name] = data[name]
+        elif field.default is not MISSING:
+            merged[name] = field.default
+        else:
+            raise ValueError(f"Missing required FieldTrainConfig key: {name}")
+    for key, value in (overrides or {}).items():
+        if key not in valid_fields:
+            raise ValueError(f"Unknown FieldTrainConfig override: {key}")
+        if value is not None:
+            merged[key] = value
+    return FieldTrainConfig(**merged)
 
 
 def _move_value(value: Any, device: torch.device) -> Any:
@@ -198,19 +225,22 @@ def evaluate_field_model(
             sample_count += batch_size
     if not metric_rows:
         raise ValueError("Cannot evaluate on an empty loader")
-    count_keys = {"false_safe_count", "unsafe_count"}
+    count_keys = {"false_safe_count", "unsafe_count", "false_reject_count", "safe_count"}
     keys = metric_rows[0].keys()
     metrics = {}
     for key in keys:
         if key in count_keys:
             metrics[key] = float(sum(row[key] for row in metric_rows))
-        elif key == "false_safe_rate":
+        elif key in {"false_safe_rate", "false_reject_rate"}:
             continue
         else:
             metrics[key] = float(sum(row[key] for row in metric_rows) / len(metric_rows))
     unsafe_count = metrics.get("unsafe_count", 0.0)
     false_safe_count = metrics.get("false_safe_count", 0.0)
+    safe_count = metrics.get("safe_count", 0.0)
+    false_reject_count = metrics.get("false_reject_count", 0.0)
     metrics["false_safe_rate"] = float(false_safe_count / unsafe_count if unsafe_count > 0 else 0.0)
+    metrics["false_reject_rate"] = float(false_reject_count / safe_count if safe_count > 0 else 0.0)
     loss_keys = losses[0].keys()
     for key in loss_keys:
         metrics[key] = float(sum(row[key] for row in losses) / max(len(losses), 1))
@@ -428,7 +458,9 @@ def load_field_model_checkpoint(
 ) -> torch.nn.Module:
     checkpoint = torch.load(Path(path), map_location=torch.device(device), weights_only=False)
     model_config = dict(checkpoint["model_config"])
-    if backend is not None and backend != "auto":
+    if backend is None and checkpoint.get("resolved_backend"):
+        model_config["backend"] = str(checkpoint["resolved_backend"])
+    elif backend is not None and backend != "auto":
         model_config["backend"] = backend
     model = build_field_fnogno(model_config)
     if backend == "neuralop" and getattr(model, "backend", None) != "neuralop":
